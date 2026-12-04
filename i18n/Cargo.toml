@@ -1,0 +1,6 @@
+[package]
+name = "oriel-ui-i18n"
+version = "0.1.0"
+edition = "2024"
+description = "The words of the oriel desktop's programs, in English and Chinese, looked up while compiling"
+license = "MIT"

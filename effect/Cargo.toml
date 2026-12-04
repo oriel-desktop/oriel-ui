@@ -1,0 +1,10 @@
+[package]
+name = "oriel-ui-effect"
+version = "0.1.0"
+edition = "2024"
+description = "How an oriel-ui layer surface or popup comes, goes and moves, drawn by oriel (oriel-surface-effect-v1)"
+license = "MIT"
+
+[dependencies]
+oriel-ui = { path = ".." }
+log = "0.4"

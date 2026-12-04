@@ -1,0 +1,6 @@
+[package]
+name = "oriel-ui-palette"
+version = "0.1.0"
+edition = "2024"
+description = "Shared colour palette for the oriel desktop environment"
+license = "MIT"

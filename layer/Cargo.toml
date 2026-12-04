@@ -1,0 +1,13 @@
+[package]
+name = "oriel-ui-layer"
+version = "0.1.0"
+edition = "2024"
+description = "Layer surfaces (wlr-layer-shell) drawn by oriel-ui: panels, docks, what shows over everything"
+license = "MIT"
+
+[dependencies]
+oriel-ui = { path = ".." }
+log = "0.4"
+
+[dev-dependencies]
+env_logger = "0.11"

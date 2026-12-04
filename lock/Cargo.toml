@@ -1,0 +1,13 @@
+[package]
+name = "oriel-ui-lock"
+version = "0.1.0"
+edition = "2024"
+description = "Locking the session (ext-session-lock) with what oriel-ui draws on each screen"
+license = "MIT"
+
+[dependencies]
+oriel-ui = { path = ".." }
+log = "0.4"
+
+[dev-dependencies]
+env_logger = "0.11"

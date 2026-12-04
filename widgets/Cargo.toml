@@ -1,0 +1,13 @@
+[package]
+name = "oriel-ui-widgets"
+version = "0.1.0"
+edition = "2024"
+description = "Components for oriel-ui: buttons, switches, fields and the like, made of its elements and following its theme"
+license = "MIT"
+
+[dependencies]
+oriel-ui = { path = ".." }
+oriel-ui-lucide = { path = "../lucide" }
+
+[dev-dependencies]
+env_logger = "0.11"

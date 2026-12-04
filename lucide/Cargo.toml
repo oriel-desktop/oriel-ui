@@ -1,0 +1,21 @@
+[package]
+name = "oriel-ui-lucide"
+version = "0.1.0"
+edition = "2024"
+description = "Lucide's icons for oriel-ui, painted in the color of the text beside them"
+license = "MIT AND ISC"
+
+[features]
+# Icon::named and Icon::all, which put every icon in the program.
+names = []
+
+[dependencies]
+oriel-ui = { path = ".." }
+
+[dev-dependencies]
+env_logger = "0.11"
+resvg = { version = "0.48", default-features = false }
+
+[[example]]
+name = "icons"
+required-features = ["names"]
