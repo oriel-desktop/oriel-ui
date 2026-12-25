@@ -54,7 +54,9 @@ vec4 premul_linear(vec4 c) {
 // toolkits do); blended in linear space, dark text on light thins out and
 // light text on dark bolds up. Adjusting the coverage for the text's
 // lightness gives what blending with gamma TEXT_GAMMA over the opposite
-// lightness would.
+// lightness would. Text's shadows, blurred or not, are blended so too, as
+// browsers blend them: blended in linear space, a dark one blurred over
+// light was half as dark as it is there.
 const float TEXT_GAMMA = 2.2;
 
 float glyph_coverage(float a, vec3 srgb) {
@@ -285,6 +287,12 @@ void main() {
         } else {
             shade = box_shadow(inst.uv, p, sigma, inst.radii);
             inside = rect_coverage(own, own_radii, p);
+        }
+        // The shadow of a text's line shows under the line, as its glyphs'
+        // shadows show under them, and is blended as they are.
+        if (inst.border.w > 0.5) {
+            inside = 0.0;
+            shade = glyph_coverage(clamp(shade, 0.0, 1.0), inst.fill.rgb);
         }
         color = premul(inst.fill) * shade * (1.0 - inside);
     } else if (is_kind(inst, KIND_INSET_SHADOW)) {

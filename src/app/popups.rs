@@ -346,19 +346,26 @@ fn placed(anchor: [i32; 4], placement: Placement, (w, h): (i32, i32), at: (i32, 
             let cx = ax + aw / 2 - w / 2;
             ((cx, ay - h), (cx, ay + ah), y >= ay + ah)
         }
+        Placement::RightCentered => {
+            let cy = ay + ah / 2 - h / 2;
+            ((ax + aw, cy), (ax - w, cy), x + w <= ax)
+        }
         Placement::Right => ((ax + aw, ay), (ax - w, ay), x + w <= ax),
         Placement::Left => ((ax - w, ay), (ax + aw, ay), x >= ax + aw),
     };
     let (ex, ey) = if flipped { (ox, oy) } else { (wx, wy) };
+    let side = placement.side();
     Placed {
         moved: Vec2::new((x - ex) as f32, (y - ey) as f32),
         flipped,
+        side: if flipped { side.opposite() } else { side },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::Side;
 
     #[test]
     fn placed_as_asked() {
@@ -368,7 +375,8 @@ mod tests {
             (80, 40),
             (75, 160),
         );
-        assert_eq!(p, Placed::default());
+        assert_eq!(p, Placed::asked(Placement::AboveCentered));
+        assert_eq!(p.side, Side::Above);
     }
 
     #[test]
@@ -394,9 +402,33 @@ mod tests {
             (70, 40),
         );
         assert!(p.flipped);
+        assert_eq!(p.side, Side::Below);
         assert_eq!(p.moved, Vec2::new(-5.0, 0.0));
         let p = placed([300, 50, 120, 22], Placement::Right, (100, 60), (200, 50));
         assert!(p.flipped);
+        assert_eq!(p.side, Side::Left);
         assert_eq!(p.moved, Vec2::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn beside_the_middle() {
+        // Beside the middle of an icon of a dock along the left edge.
+        let icon = [4, 300, 36, 36];
+        let p = placed(icon, Placement::RightCentered, (80, 40), (40, 298));
+        assert_eq!(p, Placed::asked(Placement::RightCentered));
+        // Slid down off the top of the screen, as it would not fit there.
+        let p = placed([4, 0, 36, 36], Placement::RightCentered, (80, 100), (40, 0));
+        assert_eq!(p.moved, Vec2::new(0.0, 32.0));
+        assert_eq!(p.side, Side::Right);
+        // Along the right edge, there is no room to the right: on the left.
+        let p = placed(
+            [1560, 300, 36, 36],
+            Placement::RightCentered,
+            (80, 40),
+            (1480, 298),
+        );
+        assert!(p.flipped);
+        assert_eq!(p.side, Side::Left);
+        assert_eq!(p.moved, Vec2::ZERO);
     }
 }

@@ -8,6 +8,7 @@
 //! only the ones it has not shown for longest, a page at a time.
 
 mod atlas;
+mod blur;
 mod buffer;
 mod colr;
 mod ellipsis;
@@ -99,6 +100,41 @@ pub struct PlacedGlyph {
     pub slot: GlyphSlot,
     /// Which of the buffer's runs it is of (`TextSystem::buffer`).
     pub run: usize,
+    /// Where its shadows begin in `PlacedText::shadows`, one for each of
+    /// its run's.
+    pub shadows: usize,
+}
+
+/// The glyphs of a buffer placed in physical pixels, and the shadows
+/// they cast that are blurred.
+#[derive(Default)]
+pub struct PlacedText {
+    pub glyphs: Vec<PlacedGlyph>,
+    /// For each glyph, from its `shadows`, one for each shadow of its run:
+    /// that shadow blurred, before it is moved, or `None` for one that is
+    /// not (or too big to be), which is the glyph itself again.
+    pub shadows: Vec<Option<BlurredGlyph>>,
+}
+
+impl PlacedText {
+    pub fn clear(&mut self) {
+        self.glyphs.clear();
+        self.shadows.clear();
+    }
+
+    /// The `k`th shadow of glyph `g` blurred, if it is.
+    pub fn blurred(&self, g: &PlacedGlyph, k: usize) -> Option<&BlurredGlyph> {
+        self.shadows.get(g.shadows + k)?.as_ref()
+    }
+}
+
+/// A glyph's blurred shadow, in physical pixels: a coverage mask bigger
+/// than the glyph by the room its blur takes.
+#[derive(Debug, Clone, Copy)]
+pub struct BlurredGlyph {
+    pub x: f32,
+    pub y: f32,
+    pub slot: GlyphSlot,
 }
 
 static SHARED_FONTS: OnceLock<Mutex<FontContext>> = OnceLock::new();
@@ -894,7 +930,21 @@ impl TextSystem {
         scale: f32,
         out: &mut Vec<PlacedGlyph>,
     ) -> Result<(), AtlasFull> {
-        self.glyphs_with_motion(buffer, origin, scale, false, buffer::ALL, out)
+        let mut placed = PlacedText {
+            glyphs: std::mem::take(out),
+            shadows: Vec::new(),
+        };
+        let r = self.glyphs_with_motion(
+            buffer,
+            origin,
+            scale,
+            false,
+            buffer::ALL,
+            |_| [],
+            &mut placed,
+        );
+        *out = placed.glyphs;
+        r
     }
 
     /// Like [`Self::glyphs`], with subpixel motion stabilization when `moving`
@@ -902,18 +952,24 @@ impl TextSystem {
     /// computed in buffer-local coordinates and translated by `origin * scale`,
     /// keeping inter-glyph spacing invariant during smooth scrolling. Only
     /// the glyphs of the rows in `rows` (in the buffer's coordinates) are
-    /// placed, and rasterized if they were not.
-    pub fn glyphs_with_motion(
+    /// placed, and rasterized if they were not. With each glyph come its
+    /// run's shadows blurred, as `blur` says: for each shadow of a run, the
+    /// standard deviation of its blur in physical pixels
+    /// (`TextShadow::sigma`), 0 for one not blurred.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glyphs_with_motion<B: IntoIterator<Item = f32>>(
         &mut self,
         buffer: &Buffer,
         origin: (f32, f32),
         scale: f32,
         moving: bool,
         rows: Range<f32>,
-        out: &mut Vec<PlacedGlyph>,
+        blur: impl Fn(usize) -> B,
+        out: &mut PlacedText,
     ) -> Result<(), AtlasFull> {
         let ox = origin.0 * scale;
         let oy = origin.1 * scale;
+        let mut sigmas = Vec::new();
         for s in buffer.shown_in(rows) {
             for item in s.line.items() {
                 let PositionedLayoutItem::GlyphRun(gr) = item else {
@@ -928,6 +984,8 @@ impl TextSystem {
                 let coords = run.normalized_coords();
                 let coords_hash = hash_coords(coords);
                 let skew = run.synthesis().skew().map_or(0, |s| s as i8);
+                sigmas.clear();
+                sigmas.extend(blur(run_id));
 
                 for g in gr.positioned_glyphs() {
                     let (base_x, base_y, x_bin) = if moving {
@@ -952,16 +1010,40 @@ impl TextSystem {
                         coords_hash,
                         x_bin,
                         skew,
+                        blur: 0,
                     };
-                    let Some(slot) = self.slot(font, coords.iter().map(|c| c.to_bits()), key)?
-                    else {
+                    let bits = || coords.iter().map(|c| c.to_bits());
+                    let Some(slot) = self.slot(font, bits(), key)? else {
                         continue;
                     };
-                    out.push(PlacedGlyph {
+                    let shadows = out.shadows.len();
+                    for &sigma in &sigmas {
+                        if sigma <= 0.0 {
+                            out.shadows.push(None);
+                            continue;
+                        }
+                        // Blurred, a quarter of a pixel is not seen: the
+                        // shadow is on the whole pixel nearest, made once
+                        // for all four. Those blurred alike are one.
+                        let key = GlyphKey {
+                            x_bin: SubpixelBin::Zero,
+                            blur: (sigma * 4.0).round() as u16,
+                            ..key
+                        };
+                        let x = base_x + x_bin.as_float().round();
+                        let blurred = self.slot(font, bits(), key)?.map(|slot| BlurredGlyph {
+                            x: x + slot.left as f32,
+                            y: base_y - slot.top as f32,
+                            slot,
+                        });
+                        out.shadows.push(blurred);
+                    }
+                    out.glyphs.push(PlacedGlyph {
                         x: base_x + slot.left as f32,
                         y: base_y - slot.top as f32,
                         slot,
                         run: run_id,
+                        shadows,
                     });
                 }
             }
@@ -1266,10 +1348,10 @@ mod tests {
         let font = Font::new(14.0).line_height(20.0);
         let mut buf = ts.buffer(&[("a\nb\nc", &font)], TextOptions::default());
         ts.layout(&mut buf, None);
-        let mut out = Vec::new();
-        ts.glyphs_with_motion(&buf, (0.0, 0.0), 1.0, false, 21.0..39.0, &mut out)
+        let mut out = PlacedText::default();
+        ts.glyphs_with_motion(&buf, (0.0, 0.0), 1.0, false, 21.0..39.0, |_| [], &mut out)
             .unwrap();
-        assert_eq!(out.len(), 1, "the b");
+        assert_eq!(out.glyphs.len(), 1, "the b");
         let mut made = Vec::new();
         ts.take_uploads(&mut made);
         assert_eq!(made.len(), 1);
@@ -2367,11 +2449,11 @@ mod tests {
         let mut buf = ts.buffer(&[("AAAA", &font)], TextOptions::default());
         ts.layout(&mut buf, None);
 
-        let mut base = Vec::new();
-        ts.glyphs_with_motion(&buf, (0.0, 0.0), 1.25, true, ALL, &mut base)
+        let mut base = PlacedText::default();
+        ts.glyphs_with_motion(&buf, (0.0, 0.0), 1.25, true, ALL, |_| [], &mut base)
             .unwrap();
-        assert_eq!(base.len(), 4);
-        let base_gaps: Vec<f32> = base.windows(2).map(|w| w[1].x - w[0].x).collect();
+        assert_eq!(base.glyphs.len(), 4);
+        let base_gaps: Vec<f32> = base.glyphs.windows(2).map(|w| w[1].x - w[0].x).collect();
         let uploads_before = {
             let mut u = Vec::new();
             ts.take_uploads(&mut u);
@@ -2380,17 +2462,18 @@ mod tests {
         assert!(uploads_before > 0);
 
         for frac in [0.11_f32, 0.27, 0.43, 0.68, 0.89] {
-            let mut moved = Vec::new();
+            let mut moved = PlacedText::default();
             ts.glyphs_with_motion(
                 &buf,
                 (10.0 + frac, 20.0 + frac),
                 1.25,
                 true,
                 ALL,
+                |_| [],
                 &mut moved,
             )
             .unwrap();
-            let gaps: Vec<f32> = moved.windows(2).map(|w| w[1].x - w[0].x).collect();
+            let gaps: Vec<f32> = moved.glyphs.windows(2).map(|w| w[1].x - w[0].x).collect();
             for (a, b) in base_gaps.iter().zip(&gaps) {
                 assert!(
                     (a - b).abs() < 1e-4,

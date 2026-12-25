@@ -28,6 +28,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
 use slotmap::{SlotMap, new_key_type};
 use taffy::prelude::{Position, Style, TaffyTree};
 
@@ -38,7 +39,7 @@ use crate::image::Image;
 use crate::input::TextClient;
 use crate::reactive::{Scope, Signal, defer, defer_or_now};
 use crate::shape::{Angle, Outline, Part};
-use crate::style::{Caret, Color, Font, FontPatch, Look, Shadows, TextAlign, TextShadow};
+use crate::style::{Caret, Color, Font, FontPatch, Look, Shadows, TextAlign, TextShadows};
 use crate::text::Buffer;
 use crate::text::{TextOptions, TextSystem};
 use crate::ui::bar::Bar;
@@ -114,7 +115,7 @@ pub(crate) struct TextNode {
     /// the program says (`told`).
     pub selection_color: Color,
     pub selection_told: bool,
-    pub shadow: Option<TextShadow>,
+    pub shadows: Option<TextShadows>,
 }
 
 /// Where a text's selection is, by byte offsets into its own text and its
@@ -140,8 +141,8 @@ pub(crate) struct SpanNode {
     /// Where its glyphs were placed in the window: a box for each stretch
     /// of a line it covers. Its `Placed::rect` is all of them.
     pub boxes: Vec<Rect>,
-    /// Its own shadow; its text's when it has none.
-    pub shadow: Option<TextShadow>,
+    /// Its own shadows; its text's when it has none of its own.
+    pub shadows: Option<TextShadows>,
 }
 
 /// What an input shows.
@@ -323,20 +324,26 @@ pub(crate) enum Tint {
 /// items.
 pub(crate) type RowBuilder = Rc<dyn Fn(usize) -> El>;
 
+/// What names the row of a list's item, given where the item is in the
+/// items: the name its key has, or a new one.
+pub(crate) type RowNamer = Rc<dyn Fn(usize) -> RowId>;
+
 /// A list (`ui/list.rs` says how it is made).
 pub(crate) struct ListNode {
-    /// Its rows' names, in order, each with where its item is in the items
-    /// (two items with one key are one row).
-    pub ids: Vec<(RowId, usize)>,
-    /// Where each name is in `ids`.
-    pub index: HashMap<RowId, usize>,
+    /// The name of the row of each item, in order, or `UNNAMED` for one
+    /// that needs none: only rows made, measured or focused since the
+    /// items last changed are known by their key.
+    pub ids: Vec<RowId>,
+    /// Where each named row is in `ids`.
+    pub index: FxHashMap<RowId, usize>,
     pub build: RowBuilder,
+    pub name: RowNamer,
     /// The scope its rows are made in, inside the one it was made in, which
     /// the effect following its items decides on.
     pub scope: Scope,
     pub heights: Heights,
     /// The rows made: each a scope and the box the row is in.
-    pub rows: HashMap<RowId, (Scope, NodeId)>,
+    pub rows: FxHashMap<RowId, (Scope, NodeId)>,
     /// Children as high as the rows above and below those made, which
     /// make the list as high as all its rows.
     pub above: NodeId,
@@ -356,6 +363,8 @@ pub(crate) struct ListNode {
     /// The row the focus was last in, which a list that is a `focus_group`
     /// goes on from though the row is scrolled away and no longer made.
     pub focus_row: Option<RowId>,
+    /// The row the focus was sent into and goes into once it is made.
+    pub focus_to: Option<RowId>,
     /// It scrolls, up and down.
     pub scroll: ScrollNode,
 }
@@ -1145,36 +1154,37 @@ impl Tree {
                 .children
                 .iter()
                 .filter_map(|&c| match &self.nodes[c].kind {
-                    Kind::Span(sp) => sp.shadow,
+                    Kind::Span(sp) => sp.shadows.as_ref(),
                     _ => None,
                 });
-        tn.shadow
-            .into_iter()
+        tn.shadows
+            .iter()
             .chain(spans)
             .fold(0.0, |m, s| m.max(s.reach()))
     }
 
-    /// Gives a text (or a span, the text it is in) a shadow, or takes it
-    /// away. Only painted: what the text may draw in grows by the shadow's
-    /// offset, as placing would have it.
-    pub fn set_text_shadow(&mut self, id: NodeId, shadow: Option<TextShadow>) {
+    /// Gives a text (or a span, the text it is in) shadows, or takes them
+    /// away. Only painted: what the text may draw in grows by how far the
+    /// shadows reach, as placing would have it.
+    pub fn set_text_shadows(&mut self, id: NodeId, shadows: Option<TextShadows>) {
         let Some(n) = self.nodes.get_mut(id) else {
             return;
         };
         let parent = n.link.parent;
         let (own, text) = match &mut n.kind {
-            Kind::Text(tn) => (&mut tn.shadow, Some(id)),
-            Kind::Span(sp) => (&mut sp.shadow, parent),
+            Kind::Text(tn) => (&mut tn.shadows, Some(id)),
+            Kind::Span(sp) => (&mut sp.shadows, parent),
             _ => return,
         };
-        if *own == shadow {
+        if *own == shadows {
             return;
         }
-        *own = shadow;
+        let reach = shadows.as_ref().map_or(0.0, TextShadows::reach);
+        *own = shadows;
         if let Some(text) = text
             && let Some(n) = self.nodes.get(text)
         {
-            let r = n.placed.extent.grown(shadow.map_or(0.0, TextShadow::reach));
+            let r = n.placed.extent.grown(reach);
             self.grow_extent(text, r);
         }
         self.mark_paint(id);

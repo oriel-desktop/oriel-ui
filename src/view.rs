@@ -34,14 +34,16 @@ use crate::reactive::{
 use crate::shape::{Angle, Outline, Shape};
 use crate::style::{
     Caret, Color, Ellipsis, Fill, Gradient, Look, Shadow, Shadows, TextAlign, TextShadow,
+    TextShadows,
 };
 use crate::text::TextOptions;
 use crate::theme::from_theme;
 use crate::tree::{
     self, Axis, ImageFit, ImageNode, InputNode, Kind, ListNode, NodeId, OpenPopup, PopupKind,
-    Restyle, ScrollNode, ScrollTo, Showing, TextNode, Tint, Tree,
+    Restyle, RowNamer, ScrollNode, ScrollTo, Showing, TextNode, Tint, Tree,
 };
-use crate::ui::list::RowId;
+use crate::ui::list::{self, RowId};
+use rustc_hash::FxHashMap;
 use crate::ui::{
     Click, Drag, Key, LongPress, Pinch, Pointer, PointerButton, Scrollbar, Scrolled, Wheel,
 };
@@ -63,10 +65,47 @@ pub enum Placement {
     Above,
     /// Above, its middle over the element's (a dock's labels and menus).
     AboveCentered,
+    /// To the right, its middle beside the element's (the labels and
+    /// menus of a dock along the left or right edge of the screen).
+    RightCentered,
     /// To the right, its top on the element's (a submenu).
     Right,
     /// To the left, its top on the element's.
     Left,
+}
+
+impl Placement {
+    /// The side of its element it is asked to go on.
+    pub fn side(self) -> Side {
+        match self {
+            Placement::Below => Side::Below,
+            Placement::Above | Placement::AboveCentered => Side::Above,
+            Placement::RightCentered | Placement::Right => Side::Right,
+            Placement::Left => Side::Left,
+        }
+    }
+}
+
+/// A side of the element a popup belongs to, which it is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Side {
+    #[default]
+    Below,
+    Above,
+    Right,
+    Left,
+}
+
+impl Side {
+    /// The side across the element from this one.
+    pub fn opposite(self) -> Side {
+        match self {
+            Side::Below => Side::Above,
+            Side::Above => Side::Below,
+            Side::Right => Side::Left,
+            Side::Left => Side::Right,
+        }
+    }
 }
 
 /// Where the compositor put a popup, against where it was asked to go: a
@@ -82,6 +121,20 @@ pub struct Placed {
     /// It is on the other side of its element from the one asked for:
     /// below for `Above`, to the left for `Right`.
     pub flipped: bool,
+    /// The side of its element it is on, flipped or not: what it draws
+    /// towards its element points the other way.
+    pub side: Side,
+}
+
+impl Placed {
+    /// Where a popup asked to go as `placement` is until the compositor
+    /// says: there, not moved.
+    pub fn asked(placement: Placement) -> Placed {
+        Placed {
+            side: placement.side(),
+            ..Placed::default()
+        }
+    }
 }
 
 /// What the content of a popup finds in its context.
@@ -204,6 +257,7 @@ plain_values!(
     f32, i32, bool, usize, u16, String, Color, Gradient, Shadow, Shadows, TextShadow, Image,
     Scrollbar, Corners, Edges, Caret, Angle, Cursor
 );
+plain_values!(TextShadows);
 
 macro_rules! converted_values {
     ($target:ty: $($t:ty),*) => {$(
@@ -218,10 +272,17 @@ macro_rules! converted_values {
 converted_values!(String: &str, &String);
 converted_values!(Image: &str, &Path, PathBuf);
 converted_values!(Shadows: Shadow, Vec<Shadow>);
+converted_values!(TextShadows: TextShadow, Vec<TextShadow>);
 converted_values!(Edges: f32, (f32, f32), (f32, f32, f32, f32));
 
 impl<const N: usize> IntoValue<Shadows> for [Shadow; N] {
     fn into_value(self) -> Value<Shadows> {
+        Value::Static(self.into())
+    }
+}
+
+impl<const N: usize> IntoValue<TextShadows> for [TextShadow; N] {
+    fn into_value(self) -> Value<TextShadows> {
         Value::Static(self.into())
     }
 }
@@ -476,7 +537,7 @@ pub fn text(text: impl IntoValue<String>) -> El<kind::Text> {
             select: None,
             selection_color: Color::TRANSPARENT,
             selection_told: false,
-            shadow: None,
+            shadows: None,
         })),
         Style::default(),
     );
@@ -508,7 +569,7 @@ pub fn span(text: impl IntoValue<String>) -> El<kind::Span> {
         Kind::Span(Box::new(tree::SpanNode {
             text: String::new(),
             boxes: Vec::new(),
-            shadow: None,
+            shadows: None,
         })),
         Style::default(),
     );
@@ -739,7 +800,12 @@ impl<T: 'static> Items<T> for Memo<Vec<T>> {
 /// kept as they are (with what is focused or typed in them), wherever they
 /// go, and those that show are made for new keys; a row is not made again
 /// when its item changes but keeps its key, so put what changes in signals.
-/// Two items with one key are one row: the second is left out.
+/// What the items changing costs is the key of each, looked up among the
+/// rows made: nothing is kept for the many that are not.
+///
+/// Keys are to be different: of two items with one key, the second's row is
+/// not kept by it, but made again whenever the items change (and a warning
+/// says so when it is made).
 ///
 /// A row is as high as it comes out, taken to be `estimate` high (40 unless
 /// told) until it has been made; or `row_height` says how high every row is,
@@ -767,11 +833,13 @@ where
         let id = t.create(
             Kind::List(Box::new(ListNode {
                 ids: Vec::new(),
-                index: HashMap::new(),
+                index: FxHashMap::default(),
                 build: Rc::new(move |i| items.with_items_untracked(|v| row(&v[i]).any())),
+                // Given its namer once there is one to name with.
+                name: Rc::new(|_| list::UNNAMED),
                 scope,
                 heights: Default::default(),
-                rows: HashMap::new(),
+                rows: FxHashMap::default(),
                 above,
                 below,
                 spaced: (-1.0, -1.0),
@@ -780,6 +848,7 @@ where
                 stick_to_end: 0.0,
                 viewport: 0.0,
                 focus_row: None,
+                focus_to: None,
                 scroll: ScrollNode::new(Axis::Y),
             })),
             scroll_style(Axis::Y),
@@ -788,35 +857,52 @@ where
         El::from_id(id)
     });
     let el = themed_bar(el);
-    // The name each key has, and the next name to give.
-    let names: std::cell::RefCell<(HashMap<K, RowId>, RowId)> = Default::default();
     let id = el.id;
+    let names: Rc<RefCell<Names<K>>> = Rc::default();
+    let key = Rc::new(key);
+    // Names the row of the item at a place that has none: a key that has a
+    // name has it at its first place, so this is a second item of the key.
+    let namer: RowNamer = {
+        let (names, key) = (names.clone(), key.clone());
+        Rc::new(move |i| {
+            let k = untrack(|| items.with_items_untracked(|v| key(&v[i])));
+            names.borrow_mut().name(k)
+        })
+    };
+    tree::with(|t| {
+        if let Some(Kind::List(l)) = t.get_mut(id).map(|n| &mut n.kind) {
+            l.name = namer;
+        }
+    });
     effect(move || {
         scope.decided_here();
         items.with_items(|v| {
             untrack(|| {
-                let (old, next) = &mut *names.borrow_mut();
-                let mut new = HashMap::with_capacity(v.len());
-                let mut ids = Vec::with_capacity(v.len());
+                // The names rows will still want; then each found at its
+                // item's place, which stops once all are found.
+                let mut kept = std::mem::take(&mut names.borrow_mut().by_key);
+                tree::with(|t| match t.get(id).map(|n| &n.kind) {
+                    Some(Kind::List(l)) => kept.retain(|_, r| list::wants_name(l, *r)),
+                    _ => kept.clear(),
+                });
+                let mut ids = vec![list::UNNAMED; v.len()];
+                let mut index = FxHashMap::default();
+                let mut by_key = FxHashMap::default();
                 for (i, item) in v.iter().enumerate() {
-                    let k = key(item);
-                    if new.contains_key(&k) {
-                        log::warn!("list: two items have the same key; the second is left out");
-                        continue;
+                    if kept.is_empty() {
+                        break;
                     }
-                    let r = old.remove(&k).unwrap_or_else(|| {
-                        *next += 1;
-                        *next
-                    });
-                    ids.push((r, i));
-                    new.insert(k, r);
+                    let k = key(item);
+                    if let Some(r) = kept.remove(&k) {
+                        ids[i] = r;
+                        index.insert(r, i);
+                        by_key.insert(k, r);
+                    }
                 }
-                *old = new;
+                names.borrow_mut().by_key = by_key;
                 let gone = tree::with(|t| {
                     let mut gone = Vec::new();
                     if let Some(Kind::List(l)) = t.get_mut(id).map(|n| &mut n.kind) {
-                        l.index = ids.iter().enumerate().map(|(i, &(r, _))| (r, i)).collect();
-                        let index = &l.index;
                         l.heights.keep(|r| index.contains_key(&r));
                         l.heights.changed();
                         l.ids = ids;
@@ -825,6 +911,7 @@ where
                             .extract_if(|r, _| !index.contains_key(r))
                             .map(|(_, row)| row)
                             .collect();
+                        l.index = index;
                     }
                     for &(_, node) in &gone {
                         t.remove(node);
@@ -842,6 +929,37 @@ where
         })
     });
     el
+}
+
+/// The names a list's keys have, of the rows that need one, and the last
+/// name given.
+struct Names<K> {
+    by_key: FxHashMap<K, RowId>,
+    last: RowId,
+}
+
+impl<K> Default for Names<K> {
+    fn default() -> Self {
+        Names {
+            by_key: FxHashMap::default(),
+            last: list::UNNAMED,
+        }
+    }
+}
+
+impl<K: Eq + Hash> Names<K> {
+    /// A name for the row of an item of key `k` that has none. A key that
+    /// has one is another item's: this one's row gets a name of its own,
+    /// which the key does not keep.
+    fn name(&mut self, k: K) -> RowId {
+        self.last += 1;
+        if self.by_key.contains_key(&k) {
+            log::warn!("list: two items have the same key; the second's row is not kept by it");
+        } else {
+            self.by_key.insert(k, self.last);
+        }
+        self.last
+    }
 }
 
 /// What makes an element: an element itself, or a component that is told
@@ -2149,7 +2267,7 @@ impl<K: Boxed> El<K> {
             if !shown.get() {
                 return;
             }
-            let placed = signal(Placed::default());
+            let placed = signal(Placed::asked(placement));
             provide_context(PopupPlaced(placed));
             let root = untrack(&*content).into_id();
             crate::theme::follow_ink(root);
@@ -2817,11 +2935,22 @@ impl El<kind::Text> {
         self
     }
 
-    /// A shadow under its glyphs: they again, moved and in a color of their
-    /// own (`TextShadow`). Its spans have it too unless they say otherwise.
-    /// A change of it is only painted.
+    /// A shadow under its glyphs: they again, moved, maybe blurred, and in
+    /// a color of their own (`TextShadow`). Its spans have it too unless
+    /// they say otherwise. A change of it is only painted.
     pub fn text_shadow(self, s: impl IntoValue<TextShadow>) -> Self {
-        bind(self.id, s, |t, id, s| t.set_text_shadow(id, Some(s)));
+        bind(self.id, s, |t, id, s| {
+            t.set_text_shadows(id, Some(s.into()))
+        });
+        self
+    }
+
+    /// Several shadows under its glyphs (an array, a `Vec`, or a closure
+    /// giving `TextShadows`), the first drawn over the others, as CSS has
+    /// it. It and `text_shadow` set the same thing, so whichever is given
+    /// last is the one.
+    pub fn text_shadows(self, s: impl IntoValue<TextShadows>) -> Self {
+        bind(self.id, s, |t, id, s| t.set_text_shadows(id, Some(s)));
         self
     }
 
@@ -2882,7 +3011,16 @@ impl El<kind::Span> {
     /// A shadow of its own under its glyphs, in place of its text's
     /// (`TextShadow::NONE` for none).
     pub fn text_shadow(self, s: impl IntoValue<TextShadow>) -> Self {
-        bind(self.id, s, |t, id, s| t.set_text_shadow(id, Some(s)));
+        bind(self.id, s, |t, id, s| {
+            t.set_text_shadows(id, Some(s.into()))
+        });
+        self
+    }
+
+    /// Shadows of its own under its glyphs, in place of its text's
+    /// (`TextShadows::NONE` for none), the first drawn over the others.
+    pub fn text_shadows(self, s: impl IntoValue<TextShadows>) -> Self {
+        bind(self.id, s, |t, id, s| t.set_text_shadows(id, Some(s)));
         self
     }
 }

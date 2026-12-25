@@ -230,7 +230,14 @@ impl Ui {
             }
             Go::Row(list, i) => (list, i),
         };
-        self.focus.row_wanted = tree::with(|t| Some((list, t.get(list)?.list()?.ids.get(i)?.0)));
+        // Named, so that it is found again however the items change while
+        // the list goes to it.
+        self.focus.row_wanted = list::name_row(list, i).map(|r| (list, r));
+        tree::with(|t| {
+            if let Some(tree::Kind::List(l)) = t.get_mut(list).map(|n| &mut n.kind) {
+                l.focus_to = self.focus.row_wanted.map(|(_, r)| r);
+            }
+        });
         self.take_row();
         // Not made: the list goes to it, which makes it.
         if self.focus.row_wanted.is_some() {
@@ -256,7 +263,7 @@ impl Ui {
         });
         match found {
             // Not made yet: at a frame to come.
-            Some(None) => {}
+            Some(None) => return,
             Some(Some(Some(to))) => {
                 self.set_focus(Some(to));
                 tree::with(|t| t.request_scroll(to, ScrollTo::IntoView));
@@ -264,6 +271,14 @@ impl Ui {
             // Nothing in it takes the focus, or it is gone.
             _ => self.focus.row_wanted = None,
         }
+        // Gone into, or not to be: the row need not keep its name for it.
+        tree::with(|t| {
+            if let Some(tree::Kind::List(l)) = t.get_mut(list).map(|n| &mut n.kind)
+                && l.focus_to == Some(row)
+            {
+                l.focus_to = None;
+            }
+        });
     }
 
     /// An arrow, Home or End while the focus is in a group: it goes where

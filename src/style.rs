@@ -121,14 +121,23 @@ impl Shadow {
 /// The shadow of text: its glyphs again, moved by (x, y) logical pixels
 /// (whole physical pixels, so that it is as sharp as they are) and drawn
 /// in `color` under them, a color glyph's as its outline in that color.
-/// It is not blurred: what it is for is the line of light under the
-/// label of a bevelled button, or of shade over it. It is a text's own,
-/// which its spans have unless they say otherwise; `TextShadow::NONE`
-/// gives one none.
+/// Unblurred, it is the line of light under the label of a bevelled
+/// button, or of shade over it; blurred by `blur` (as CSS has it, about
+/// twice the standard deviation of the blur, in logical pixels) it is the
+/// soft shade that keeps a label readable over a picture. It is a text's
+/// own, which its spans have unless they say otherwise; `TextShadow::NONE`
+/// gives one none. A text may have several (`TextShadows`).
+///
+/// A blurred shadow is each glyph blurred on its own, kept beside the
+/// glyph itself, so another blur is new glyphs to blur: one changed now
+/// and then is only painted again, but one that glides blurs every glyph
+/// at each step of the way. Shadows blurred alike share their glyphs;
+/// each other blur is the glyphs blurred again, and kept again.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TextShadow {
     pub x: f32,
     pub y: f32,
+    pub blur: f32,
     pub color: Color,
 }
 
@@ -136,13 +145,90 @@ impl TextShadow {
     /// No shadow, for a span of a text that has one.
     pub const NONE: TextShadow = TextShadow::new(0.0, 0.0, Color::TRANSPARENT);
 
+    /// The largest standard deviation a blur is given, in physical pixels:
+    /// what is blurred more is no softer.
+    const MAX_SIGMA: f32 = 64.0;
+
     pub const fn new(x: f32, y: f32, color: Color) -> Self {
-        Self { x, y, color }
+        Self {
+            x,
+            y,
+            blur: 0.0,
+            color,
+        }
+    }
+
+    /// Blurred by `blur` logical pixels.
+    pub const fn blur(mut self, blur: f32) -> Self {
+        self.blur = blur;
+        self
     }
 
     /// How far it goes out of the glyphs it is the shadow of.
     pub(crate) fn reach(self) -> f32 {
-        self.x.abs().max(self.y.abs())
+        1.5 * self.blur.max(0.0) + self.x.abs().max(self.y.abs())
+    }
+
+    /// The standard deviation of its blur at `scale`, in physical pixels,
+    /// in quarters of one, so that a blur that differs by less than a
+    /// quarter is the same glyphs; 0 when it is too little to be blurred.
+    pub(crate) fn sigma(self, scale: f32) -> f32 {
+        let sigma = (self.blur * 0.5 * scale).clamp(0.0, Self::MAX_SIGMA);
+        (sigma * 4.0).round() / 4.0
+    }
+}
+
+/// The shadows of a text, the first drawn over the others, as CSS has it:
+/// a tight one that keeps the edges of the glyphs over a wide soft one
+/// that shades what is around them, say, so that a label reads over any
+/// picture. Every glyph's shadows are under every glyph, and each shadow
+/// of all of them under the one before it. Shared rather than copied, and
+/// none at all is nothing to share, so they are cheap to clone and keep.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextShadows(Option<Rc<[TextShadow]>>);
+
+impl TextShadows {
+    /// None at all, for a span of a text that has some.
+    pub const NONE: TextShadows = TextShadows(None);
+
+    fn of(s: Rc<[TextShadow]>) -> Self {
+        Self((!s.is_empty()).then_some(s))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[TextShadow] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
+    /// How far they go out of the glyphs they are the shadows of.
+    pub(crate) fn reach(&self) -> f32 {
+        self.as_slice()
+            .iter()
+            .map(|s| s.reach())
+            .fold(0.0, f32::max)
+    }
+}
+
+impl From<TextShadow> for TextShadows {
+    fn from(s: TextShadow) -> Self {
+        Self::of(Rc::new([s]))
+    }
+}
+
+impl<const N: usize> From<[TextShadow; N]> for TextShadows {
+    fn from(s: [TextShadow; N]) -> Self {
+        Self::of(Rc::new(s))
+    }
+}
+
+impl From<Vec<TextShadow>> for TextShadows {
+    fn from(s: Vec<TextShadow>) -> Self {
+        Self::of(s.into())
+    }
+}
+
+impl FromIterator<TextShadow> for TextShadows {
+    fn from_iter<I: IntoIterator<Item = TextShadow>>(iter: I) -> Self {
+        Self::of(iter.into_iter().collect())
     }
 }
 

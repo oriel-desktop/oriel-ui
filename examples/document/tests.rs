@@ -664,7 +664,7 @@ fn each_run_is_drawn_as_it_is_marked() {
             "code" => CODE,
             _ => INK,
         };
-        let drawn = paints(&looks, false)[*run];
+        let drawn = paints(&looks, false)[*run].clone();
         assert_eq!(
             (drawn.color, drawn.underline),
             (color, says == "link"),

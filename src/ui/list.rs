@@ -1,14 +1,20 @@
 //! A list's rows: which are made, how high they are, and where the list is
 //! scrolled when that changes.
 //!
-//! A list has an item for each row, and knows each by its key (`view::list`
-//! keeps which name a key has, `RowId`). Only the rows that show, and a
-//! couple either side, are made, each in a box of its own between two
-//! spacers as high as the rows above and below them. A row is as high as
-//! the list says (`row_height`), or as it comes out: until it has been made
-//! and laid out it is taken to be as high as `estimate`, and what it is
-//! measured at is kept by its name, so that it is not measured again when
-//! rows come and go above it.
+//! A list has an item for each row. Only the rows that show, and a couple
+//! either side, are made, each in a box of its own between two spacers as
+//! high as the rows above and below them. A row is as high as the list says
+//! (`row_height`), or as it comes out: until it has been made and laid out
+//! it is taken to be as high as `estimate`, and what it is measured at is
+//! kept by its name, so that it is not measured again when rows come and go
+//! above it.
+//!
+//! A row is known by its item's key, through a name (`RowId`) that
+//! `view::list` keeps for the key; but only a row that needs one has one:
+//! one made, measured, focused or anchored to (`wants_name`). The others,
+//! nearly all of a long list, are only places in it, so that what its
+//! items changing costs is a key worked out for each item and looked up
+//! among the few named, and nothing kept for each.
 //!
 //! When rows above those that show change height, or come or go, the list
 //! is scrolled by as much, so that what shows does not move: each placing
@@ -24,8 +30,9 @@
 //! is to be made again (`place`), and `sync` makes and removes rows, until
 //! nothing changes.
 
-use std::collections::HashMap;
 use std::ops::Range;
+
+use rustc_hash::FxHashMap;
 
 use taffy::prelude::Dimension;
 
@@ -38,14 +45,21 @@ const OVERSCAN: usize = 2;
 /// How far a row's height may be from what was kept and still be the same.
 const SAME: f32 = 0.5;
 
-/// A row's name, the same for as long as the list has an item of its key.
+/// A row's name, the same for as long as the list has an item of its key
+/// and the row needs a name.
 pub(crate) type RowId = u64;
+
+/// What `ListNode::ids` has for a row with no name; names begin at 1.
+pub(crate) const UNNAMED: RowId = 0;
 
 /// Where a list was scrolled, to be kept there when rows above change.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Anchor {
     /// This far down into this row.
     Row(RowId, f32),
+    /// This far down into the row at this place, which has no name (it was
+    /// scrolled to and is not made yet): once made, it is a `Row`.
+    Place(usize, f32),
     /// At its end (a list that sticks to it).
     End,
 }
@@ -57,7 +71,7 @@ pub(crate) struct Heights {
     /// until then.
     pub fixed: Option<f32>,
     pub estimate: f32,
-    measured: HashMap<RowId, f32>,
+    measured: FxHashMap<RowId, f32>,
     /// Where each row begins, and last where they all end; worked out again
     /// by `refresh` when `stale`.
     tops: Vec<f32>,
@@ -69,7 +83,7 @@ impl Default for Heights {
         Self {
             fixed: None,
             estimate: 40.0,
-            measured: HashMap::new(),
+            measured: FxHashMap::default(),
             tops: vec![0.0],
             stale: true,
         }
@@ -87,20 +101,28 @@ impl Heights {
         self.measured.retain(|&id, _| alive(id));
     }
 
+    /// Whether what the row `id` came out at is kept.
+    fn is_measured(&self, id: RowId) -> bool {
+        self.measured.contains_key(&id)
+    }
+
     fn height(&self, id: RowId) -> f32 {
-        self.fixed
-            .unwrap_or_else(|| self.measured.get(&id).copied().unwrap_or(self.estimate))
+        match self.fixed {
+            Some(h) => h,
+            None if id == UNNAMED => self.estimate,
+            None => self.measured.get(&id).copied().unwrap_or(self.estimate),
+        }
     }
 
     /// Works out where the rows begin, if that may have changed.
-    fn refresh(&mut self, ids: &[(RowId, usize)]) {
+    fn refresh(&mut self, ids: &[RowId]) {
         if self.fixed.is_some() || (!self.stale && self.tops.len() == ids.len() + 1) {
             return;
         }
         self.tops.clear();
         self.tops.reserve(ids.len() + 1);
         let mut y = 0.0;
-        for &(id, _) in ids {
+        for &id in ids {
             self.tops.push(y);
             y += self.height(id);
         }
@@ -166,7 +188,37 @@ pub(crate) fn row_top(t: &mut Tree, id: NodeId, i: usize) -> Option<f32> {
 
 /// The box of row `i` of a list, if it is made.
 pub(crate) fn row_box(l: &ListNode, i: usize) -> Option<NodeId> {
-    l.rows.get(&l.ids.get(i)?.0).map(|row| row.1)
+    l.rows.get(l.ids.get(i)?).map(|row| row.1)
+}
+
+/// Whether the row named `r` is to keep its name when the items change:
+/// it is made, its height was measured, the focus was last in it or the
+/// list is anchored to it. Every other row is named again if it is made.
+pub(crate) fn wants_name(l: &ListNode, r: RowId) -> bool {
+    l.rows.contains_key(&r)
+        || l.heights.is_measured(r)
+        || l.focus_row == Some(r)
+        || l.focus_to == Some(r)
+        || matches!(l.anchor, Some(Anchor::Row(a, _)) if a == r)
+}
+
+/// The name of row `i` of the list `id`, given one if it has none.
+pub(crate) fn name_row(id: NodeId, i: usize) -> Option<RowId> {
+    let (r, name) = tree::with(|t| {
+        let l = list_mut(t, id)?;
+        Some((*l.ids.get(i)?, l.name.clone()))
+    })?;
+    if r != UNNAMED {
+        return Some(r);
+    }
+    // The program's key says it, so not while the tree is borrowed.
+    let r = name(i);
+    tree::with(|t| {
+        let l = list_mut(t, id)?;
+        l.ids[i] = r;
+        l.index.insert(r, i);
+        Some(r)
+    })
 }
 
 /// Which of a list's rows is in the box `node`.
@@ -241,7 +293,7 @@ pub(super) fn place(t: &mut Tree, id: NodeId) -> bool {
     let made = wanted.len() == l.rows.len()
         && l.ids[wanted.clone()]
             .iter()
-            .all(|(r, _)| l.rows.contains_key(r));
+            .all(|r| l.rows.contains_key(r));
     !l.settled || !made || spaced != l.spaced
 }
 
@@ -273,7 +325,11 @@ fn anchor(l: &ListNode, scroll: f32, max: f32) -> Option<Anchor> {
         return None;
     }
     let i = l.heights.index_at(scroll, n);
-    Some(Anchor::Row(l.ids[i].0, scroll - l.heights.top(i)))
+    let into = scroll - l.heights.top(i);
+    Some(match l.ids[i] {
+        UNNAMED => Anchor::Place(i, into),
+        r => Anchor::Row(r, into),
+    })
 }
 
 /// The rows to make for a list scrolled to `scroll`.
@@ -298,7 +354,8 @@ fn spaced(l: &ListNode, rows: &Range<usize>) -> (f32, f32) {
 /// removes those that do not; the rows are laid out in order between
 /// spacers as high as the rest.
 pub(super) fn sync(id: NodeId) {
-    let Some((build, scope, wanted, gone)) = tree::with(|t| {
+    // Where it goes, which rows those are, and which of them have no name.
+    let Some((wanted, unnamed, name)) = tree::with(|t| {
         let n = t.get_mut(id)?;
         let pos = n.placed.scroll;
         let Kind::List(l) = &mut n.kind else {
@@ -312,27 +369,43 @@ pub(super) fn sync(id: NodeId) {
                 Some(&i) => l.heights.top(i) + into,
                 None => pos,
             },
+            Some(Anchor::Place(i, into)) => l.heights.top(i.min(l.ids.len())) + into,
             None => pos,
         };
         l.settled = true;
         let wanted = wanted(l, to);
-        let keep: Vec<(RowId, usize)> = l.ids[wanted.clone()].to_vec();
-        let gone: Vec<(Scope, NodeId)> = l
-            .rows
-            .extract_if(|r, _| !keep.iter().any(|(k, _)| k == r))
-            .map(|(_, row)| row)
-            .collect();
-        let found = (l.build.clone(), l.scope, keep);
+        let unnamed: Vec<usize> = wanted.clone().filter(|&i| l.ids[i] == UNNAMED).collect();
+        let name = l.name.clone();
         if to != pos {
             n.placed.scroll = to;
             if let Some(m) = n.scroller_mut().and_then(|s| s.motion.as_mut()) {
                 m.shift(to - pos);
             }
         }
+        Some((wanted, unnamed, name))
+    }) else {
+        return;
+    };
+    // Naming works out the item's key, which is the program's to say, so
+    // not while the tree is borrowed.
+    let named: Vec<(usize, RowId)> = unnamed.into_iter().map(|i| (i, name(i))).collect();
+    let Some((build, scope, gone)) = tree::with(|t| {
+        let l = list_mut(t, id)?;
+        for &(i, r) in &named {
+            l.ids[i] = r;
+            l.index.insert(r, i);
+        }
+        let keep = &l.ids[wanted.clone()];
+        let gone: Vec<(Scope, NodeId)> = l
+            .rows
+            .extract_if(|r, _| !keep.contains(r))
+            .map(|(_, row)| row)
+            .collect();
+        let found = (l.build.clone(), l.scope);
         for &(_, node) in &gone {
             t.remove(node);
         }
-        Some((found.0, found.1, found.2, gone))
+        Some((found.0, found.1, gone))
     }) else {
         return;
     };
@@ -340,11 +413,15 @@ pub(super) fn sync(id: NodeId) {
         scope.dispose();
     }
     if scope.is_alive() {
-        for &(r, item) in &wanted {
-            let made = tree::with(|t| list_mut(t, id).is_none_or(|l| l.rows.contains_key(&r)));
-            if made {
+        for item in wanted.clone() {
+            let r = tree::with(|t| {
+                let l = list_mut(t, id)?;
+                let r = l.ids[item];
+                (!l.rows.contains_key(&r)).then_some(r)
+            });
+            let Some(r) = r else {
                 continue;
-            }
+            };
             let row_scope = scope.run(Scope::new);
             let build = build.clone();
             let node = row_scope.run(|| col().child(build(item))).into_id();
@@ -360,20 +437,13 @@ pub(super) fn sync(id: NodeId) {
             return;
         };
         let (above, below, fixed) = (l.above, l.below, l.heights.fixed);
-        let range = match (wanted.first(), wanted.last()) {
-            (Some(a), Some(_)) => {
-                let start = l.index[&a.0];
-                start..start + wanted.len()
-            }
-            _ => 0..0,
-        };
-        let spaced = spaced(l, &range);
+        let spaced = spaced(l, &wanted);
         l.spaced = spaced;
         let mut children = vec![above];
         children.extend(
-            wanted
+            l.ids[wanted.clone()]
                 .iter()
-                .filter_map(|(r, _)| l.rows.get(r).map(|&(_, n)| n)),
+                .filter_map(|r| l.rows.get(r).map(|&(_, n)| n)),
         );
         children.push(below);
         let rows = children[1..children.len() - 1].to_vec();
@@ -410,7 +480,7 @@ mod tests {
             let Kind::List(l) = &t.get(list.id()?)?.kind else {
                 return None;
             };
-            let node = l.rows.get(&l.ids.get(i)?.0)?.1;
+            let node = l.rows.get(l.ids.get(i)?)?.1;
             Some(t.get(node)?.placed.rect)
         })
     }
@@ -607,18 +677,74 @@ mod tests {
     }
 
     #[test]
-    fn two_items_with_one_key_are_one_row() {
+    fn two_items_with_one_key_are_two_rows() {
         let items = signal(vec![1, 2, 2, 3]);
         let l = NodeRef::new();
         let view = col().child(list(items, |&i| i, |_| row().h(10.0)).h(100.0).node_ref(l));
         let mut r = Rig::new(view, (100.0, 100.0));
         r.frame();
-        assert_eq!(scrolled(l).1, 0.0);
-        let rows = tree::with(|t| match &t.get(l.id().unwrap()).unwrap().kind {
-            Kind::List(l) => l.ids.len(),
-            _ => 0,
+        let rows = |r: &mut Rig| {
+            r.frame();
+            tree::with(|t| match &t.get(l.id().unwrap()).unwrap().kind {
+                Kind::List(l) => (l.ids.len(), l.rows.len()),
+                _ => (0, 0),
+            })
+        };
+        assert_eq!(rows(&mut r), (4, 4), "each made, the second with a name of its own");
+        items.set(vec![2, 1, 2, 3]);
+        flush();
+        assert_eq!(rows(&mut r), (4, 4));
+    }
+
+    #[test]
+    fn items_changing_cost_a_key_for_each_until_the_rows_made_are_found() {
+        let items = signal((0..100_000).collect::<Vec<usize>>());
+        let keys = Rc::new(Cell::new(0));
+        let k = keys.clone();
+        let made = Rc::new(Cell::new(0));
+        let m = made.clone();
+        let l = NodeRef::new();
+        let view = col().child(
+            list(
+                items,
+                move |&i| {
+                    k.set(k.get() + 1);
+                    i
+                },
+                move |_| {
+                    m.set(m.get() + 1);
+                    row()
+                },
+            )
+            .row_height(10.0)
+            .h(100.0)
+            .node_ref(l),
+        );
+        let mut r = Rig::new(view, (100.0, 100.0));
+        let shown = made.get();
+        assert!(shown < 20, "{shown} rows made");
+        assert!(keys.get() <= shown, "only the rows made were named");
+        // One more at the end: the rows made are the first, found at once.
+        keys.set(0);
+        items.update(|v| v.push(100_000));
+        flush();
+        r.frame();
+        assert!(keys.get() <= shown, "{} keys worked out", keys.get());
+        assert_eq!(made.get(), shown, "no row made again");
+        // Turned round, all are looked at once, and the rows that show now
+        // are made; those that showed are gone.
+        keys.set(0);
+        items.update(|v| v.reverse());
+        flush();
+        r.frame();
+        assert!(keys.get() <= 100_001, "{} keys worked out", keys.get());
+        // What showed is kept where it shows: at the end now.
+        assert_eq!(scrolled(l), (1_000_010.0 - 100.0, 1_000_010.0 - 100.0));
+        let (names, rows) = tree::with(|t| match &t.get(l.id().unwrap()).unwrap().kind {
+            Kind::List(l) => (l.index.len(), l.rows.len()),
+            _ => (0, 0),
         });
-        assert_eq!(rows, 3);
+        assert!(names <= rows + 1, "{names} names for {rows} rows made");
     }
 
     #[test]

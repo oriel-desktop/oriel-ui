@@ -8,8 +8,10 @@ use crate::edit::Laid;
 use crate::geom::{Corners, Vec2};
 use crate::gpu::{self, Instance};
 use crate::image::Images;
-use crate::style::{Color, Fill, Gradient, GradientForm, Lines, Look, TextAlign, TextShadow};
-use crate::text::{AtlasFull, Buffer, PlacedGlyph, Stroke, TextSystem};
+use crate::style::{
+    Color, Fill, Gradient, GradientForm, Lines, Look, TextAlign, TextShadow, TextShadows,
+};
+use crate::text::{AtlasFull, Buffer, GlyphSlot, PlacedGlyph, PlacedText, Stroke, TextSystem};
 use crate::tree::{InputNode, Kind, Node, NodeId, Rect, Showing, Tint, Tree};
 
 /// How thick the ring round what has the focus is.
@@ -44,27 +46,34 @@ struct BoxPaint {
     round: Option<(Rect, Corners)>,
 }
 
-/// How one run of a text's glyphs is drawn: in its color, over its shadow
-/// if it has one, both with the opacity already in their alpha, and with
-/// the lines it has.
-#[derive(Clone, Copy)]
+/// How one run of a text's glyphs is drawn: in its color, with the
+/// opacity already in its alpha, over its shadows, and with the lines it
+/// has.
+#[derive(Clone)]
 struct RunInk {
     color: Color,
-    shadow: Option<TextShadow>,
+    shadows: TextShadows,
+    opacity: f32,
     lines: Lines,
 }
 
 impl RunInk {
-    fn new(color: Color, shadow: Option<TextShadow>, lines: Lines, opacity: f32) -> Self {
-        let shadow = shadow.filter(|s| s.color.a > 0.0).map(|s| TextShadow {
-            color: s.color.alpha(opacity),
-            ..s
-        });
+    fn new(color: Color, shadows: TextShadows, lines: Lines, opacity: f32) -> Self {
         Self {
             color: color.alpha(opacity),
-            shadow,
+            shadows,
+            opacity,
             lines,
         }
+    }
+
+    /// Its `k`th shadow, with the opacity in its color, if it shows.
+    fn shadow(&self, k: usize) -> Option<TextShadow> {
+        let s = *self.shadows.as_slice().get(k)?;
+        (s.color.a > 0.0).then(|| TextShadow {
+            color: s.color.alpha(self.opacity),
+            ..s
+        })
     }
 }
 
@@ -74,7 +83,7 @@ pub(super) struct Painter {
     /// they begin and how many they are, and gradients, which a rect names
     /// by one `vec4` saying where its background's and its border's begin.
     pub parts: Vec<[f32; 4]>,
-    glyphs: Vec<PlacedGlyph>,
+    glyphs: PlacedText,
     scale: f32,
     /// How high the surface is, in logical pixels.
     height: f32,
@@ -85,7 +94,7 @@ impl Painter {
         Self {
             out: Vec::new(),
             parts: Vec::new(),
-            glyphs: Vec::new(),
+            glyphs: PlacedText::default(),
             scale,
             height,
         }
@@ -309,6 +318,31 @@ impl Painter {
         self.push(inst, clip, round);
     }
 
+    /// A rect blurred with standard deviation `sigma` (physical pixels):
+    /// the blurred shadow of a text's line, which, as its glyphs' shadows,
+    /// shows under where the line is and is blended as text is, unlike a
+    /// box's.
+    fn blurred(
+        &mut self,
+        r: Rect,
+        sigma: f32,
+        color: Color,
+        clip: Rect,
+        round: Option<(Rect, Corners)>,
+    ) {
+        let [x, y, w, h] = self.snap(r);
+        let reach = 3.0 * sigma;
+        let inst = Instance {
+            rect: [x - reach, y - reach, w + 2.0 * reach, h + 2.0 * reach],
+            fill: color.to_array(),
+            border: [0.0, 0.0, 0.0, 1.0],
+            uv: [x, y, w, h],
+            params: [gpu::KIND_SHADOW, sigma, 0.0, 0.0],
+            ..Instance::default()
+        };
+        self.push(inst, clip, round);
+    }
+
     fn stroke_rect(
         &mut self,
         r: Rect,
@@ -453,8 +487,9 @@ impl Painter {
     /// The glyphs of laid-out text whose top-left corner is at `origin`,
     /// each as its run says (the first for a run that says nothing): first
     /// the shadows of all of them, so that no glyph's shadow is over the
-    /// glyph before it, then the glyphs. Only those of rows that show are
-    /// drawn, however many the text has.
+    /// glyph before it, the last shadow of each under the one before it,
+    /// then the glyphs. Only those of rows that show are drawn, however
+    /// many the text has.
     fn glyphs(
         &mut self,
         ts: &mut TextSystem,
@@ -487,88 +522,103 @@ impl Painter {
         } else {
             ((origin.0 * s).round() / s, (origin.1 * s).round() / s)
         };
-        let mut glyphs = std::mem::take(&mut self.glyphs);
-        glyphs.clear();
+        let mut placed = std::mem::take(&mut self.glyphs);
+        placed.clear();
         // Ink goes out of its row by as much as a font's size, and its
-        // shadow out of that. What cuts off a popup is far outside it: what
+        // shadows out of that. What cuts off a popup is far outside it: what
         // shows of that is the surface.
-        let shadows = runs.iter().filter_map(|r| r.shadow);
-        let reach = shadows.fold(0.0_f32, |m, s| m.max(s.reach())) + buffer.largest();
+        let reach = runs.iter().map(|r| r.shadows.reach()).fold(0.0, f32::max);
+        let reach = reach + buffer.largest();
         let (top, bottom) = (clip.y.max(0.0), (clip.y + clip.h).min(self.height));
         let rows = top - reach - origin.1..bottom + reach - origin.1;
-        let result = ts.glyphs_with_motion(buffer, origin, s, moving, rows.clone(), &mut glyphs);
-        let run = |g: &PlacedGlyph| *runs.get(g.run).unwrap_or(&runs[0]);
-        let glyph = |g: &PlacedGlyph, (dx, dy): (f32, f32), color: Color, tint: bool| {
-            let kind = if g.slot.color {
-                gpu::KIND_COLOR_GLYPH
-            } else {
-                gpu::KIND_GLYPH
-            };
-            let (w, h) = (g.slot.width as f32, g.slot.height as f32);
-            Instance {
-                rect: [g.x + dx, g.y + dy, w, h],
-                fill: color.to_array(),
-                uv: [g.slot.x as f32, g.slot.y as f32, w, h],
-                // A color glyph's shadow is its outline, in the shadow's
-                // color; and which page of its atlas the glyph is in.
-                params: [kind, if tint { 1.0 } else { 0.0 }, g.slot.page as f32, 0.0],
-                ..Instance::default()
-            }
+        let ink = move |i: usize| runs.get(i).unwrap_or(&runs[0]);
+        // How blurred each shadow of a run is; one that does not show is
+        // not blurred, there being nothing to see.
+        let sigma = move |i: usize| {
+            let r = ink(i);
+            (0..r.shadows.as_slice().len()).map(move |k| r.shadow(k).map_or(0.0, |sh| sh.sigma(s)))
         };
-        let ink = |i: usize| *runs.get(i).unwrap_or(&runs[0]);
+        let result =
+            ts.glyphs_with_motion(buffer, origin, s, moving, rows.clone(), sigma, &mut placed);
+        let run = |g: &PlacedGlyph| ink(g.run);
         let strokes = if runs.iter().any(|r| r.lines.any()) {
             ts.strokes(buffer, rows, |i| ink(i).lines.any())
         } else {
             Vec::new()
         };
         // Each line wanted of each stroke, moved by `by` (logical pixels).
-        let lines = |under: bool, by: (f32, f32)| {
-            strokes.iter().filter_map(move |st| {
-                let lines = ink(st.run).lines;
-                let wanted = if under { lines.under } else { lines.through };
-                wanted.then(|| (st.run, line(s, st, under, origin, by, moving)))
-            })
+        let wanted = |st: &Stroke, under: bool| {
+            let lines = ink(st.run).lines;
+            if under { lines.under } else { lines.through }
         };
-        if runs.iter().any(|r| r.shadow.is_some()) {
-            let shadows: Vec<(Rect, Color)> = [true, false]
-                .into_iter()
-                .flat_map(|under| {
-                    strokes.iter().filter_map(move |st| {
-                        let r = ink(st.run);
-                        let sh = r.shadow?;
-                        let wanted = if under {
-                            r.lines.under
-                        } else {
-                            r.lines.through
-                        };
-                        wanted.then(|| (line(s, st, under, origin, (sh.x, sh.y), moving), sh.color))
-                    })
-                })
-                .collect();
-            for (r, c) in shadows {
-                self.fill(r, 0.0, c, clip, round);
-            }
-            for g in &glyphs {
-                if let Some(sh) = run(g).shadow {
-                    let by = ((sh.x * s).round(), (sh.y * s).round());
-                    self.push(glyph(g, by, sh.color, true), clip, round);
+        let lines = |under: bool, by: (f32, f32)| {
+            strokes
+                .iter()
+                .filter(move |st| wanted(st, under))
+                .map(move |st| (st.run, line(s, st, under, origin, by, moving)))
+        };
+        // Each shadow of all of them, the last first: its lines', then its
+        // glyphs'.
+        let depth = runs.iter().map(|r| r.shadows.as_slice().len()).max();
+        for k in (0..depth.unwrap_or(0)).rev() {
+            for under in [true, false] {
+                for st in strokes.iter().filter(|st| wanted(st, under)) {
+                    let Some(sh) = ink(st.run).shadow(k) else {
+                        continue;
+                    };
+                    let r = line(s, st, under, origin, (sh.x, sh.y), moving);
+                    let sigma = sh.sigma(s);
+                    if sigma > 0.0 {
+                        self.blurred(r, sigma, sh.color, clip, round);
+                    } else {
+                        self.fill(r, 0.0, sh.color, clip, round);
+                    }
                 }
+            }
+            for g in &placed.glyphs {
+                let Some(sh) = run(g).shadow(k) else {
+                    continue;
+                };
+                let (dx, dy) = ((sh.x * s).round(), (sh.y * s).round());
+                // One too big to blur is left as it is.
+                let inst = match placed.blurred(g, k) {
+                    Some(b) => glyph((b.x + dx, b.y + dy), &b.slot, sh.color, true),
+                    None => glyph((g.x + dx, g.y + dy), &g.slot, sh.color, true),
+                };
+                self.push(inst, clip, round);
             }
         }
         // Lines under the glyphs, and through them over them.
-        let under: Vec<(usize, Rect)> = lines(true, (0.0, 0.0)).collect();
-        for (i, r) in under {
+        for (i, r) in lines(true, (0.0, 0.0)) {
             self.fill(r, 0.0, ink(i).color, clip, round);
         }
-        for g in &glyphs {
-            self.push(glyph(g, (0.0, 0.0), run(g).color, false), clip, round);
+        for g in &placed.glyphs {
+            self.push(glyph((g.x, g.y), &g.slot, run(g).color, false), clip, round);
         }
-        let through: Vec<(usize, Rect)> = lines(false, (0.0, 0.0)).collect();
-        for (i, r) in through {
+        for (i, r) in lines(false, (0.0, 0.0)) {
             self.fill(r, 0.0, ink(i).color, clip, round);
         }
-        self.glyphs = glyphs;
+        self.glyphs = placed;
         result
+    }
+}
+
+/// A glyph from its place in the atlas, at (x, y): the glyph itself, or
+/// its shadow (`tint`), which of a color glyph is its outline in the
+/// shadow's color.
+fn glyph((x, y): (f32, f32), slot: &GlyphSlot, color: Color, tint: bool) -> Instance {
+    let kind = if slot.color {
+        gpu::KIND_COLOR_GLYPH
+    } else {
+        gpu::KIND_GLYPH
+    };
+    let (w, h) = (slot.width as f32, slot.height as f32);
+    Instance {
+        rect: [x, y, w, h],
+        fill: color.to_array(),
+        uv: [slot.x as f32, slot.y as f32, w, h],
+        params: [kind, if tint { 1.0 } else { 0.0 }, slot.page as f32, 0.0],
+        ..Instance::default()
     }
 }
 
@@ -747,21 +797,25 @@ impl Ctx<'_> {
             self.p.boxed(&b, &look, opacity);
         }
 
-        // A text's own color and shadow, and then its spans', which are
+        // A text's own color and shadows, and then its spans', which are
         // theirs or its.
         let runs: Vec<RunInk> = match &n.kind {
-            Kind::Text(tn) => std::iter::once(RunInk::new(color, tn.shadow, lines, opacity))
-                .chain(n.link.children.iter().filter_map(|&c| {
-                    let span = &self.t.nodes[c];
-                    let Kind::Span(sp) = &span.kind else {
-                        return None;
-                    };
-                    let look = st.look(c, span);
-                    let color = look.color.unwrap_or(color);
-                    let shadow = sp.shadow.or(tn.shadow);
-                    Some(RunInk::new(color, shadow, lines.with(&look), opacity))
-                }))
-                .collect(),
+            Kind::Text(tn) => {
+                let own = tn.shadows.clone().unwrap_or_default();
+                std::iter::once(RunInk::new(color, own, lines, opacity))
+                    .chain(n.link.children.iter().filter_map(|&c| {
+                        let span = &self.t.nodes[c];
+                        let Kind::Span(sp) = &span.kind else {
+                            return None;
+                        };
+                        let look = st.look(c, span);
+                        let color = look.color.unwrap_or(color);
+                        let shadows = sp.shadows.as_ref().or(tn.shadows.as_ref());
+                        let shadows = shadows.cloned().unwrap_or_default();
+                        Some(RunInk::new(color, shadows, lines.with(&look), opacity))
+                    }))
+                    .collect()
+            }
             _ => Vec::new(),
         };
         // The spans' backgrounds and shadows (a ring while focused), on
@@ -1009,7 +1063,7 @@ impl Ctx<'_> {
                         .map(|rp| {
                             RunInk::new(
                                 rp.color,
-                                rp.shadow,
+                                rp.shadows.clone(),
                                 Lines {
                                     under: rp.underline,
                                     through: rp.strikethrough,
@@ -1019,7 +1073,8 @@ impl Ctx<'_> {
                         })
                         .collect();
                     if inks.is_empty() {
-                        inks.push(RunInk::new(default_color, None, Lines::default(), opacity));
+                        let none = TextShadows::NONE;
+                        inks.push(RunInk::new(default_color, none, Lines::default(), opacity));
                     }
                     let at = (origin.x + text_origin.x, origin.y + text_origin.y);
                     self.p
@@ -1251,7 +1306,8 @@ impl Ctx<'_> {
         } else {
             1.0
         };
-        let run = RunInk::new(color, None, Lines::default(), faded * opacity);
+        let none = TextShadows::NONE;
+        let run = RunInk::new(color, none, Lines::default(), faded * opacity);
         self.p
             .glyphs(self.ts, &shown.buffer, origin, &[run], clip, round)?;
         let ink = color.alpha(opacity);

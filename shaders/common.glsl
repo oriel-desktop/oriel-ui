@@ -9,14 +9,18 @@ struct Inst {
                         // far it is moved; images: xy its turn (cosine, sine)
     vec4 border;        // border widths: top, right, bottom, left (inset shadows too);
                         // shadows: x how much the box and the parts of its shape are
-                        // grown, y and z how far it is moved from the box that casts it;
+                        // grown, y and z how far it is moved from the box that casts it,
+                        // w 1 for a text's line's, which is not cut out where that box
+                        // is and is blended as text is;
                         // images: center (xy) and half size (zw), which `rect` holds
                         // the bounding box of
     vec4 uv;            // glyphs: place in the atlas (x, y, w, h); shadows: the box casting it;
                         // rects and inset shadows: the box, which `rect` is wider than
                         // by what its shape adds;
                         // images: the part shown (u0, v0, u1, v1)
-    vec4 params;        // x: kind; glyphs: z the page of the atlas; shadows: y sigma; images: y texture; rects: y where the `vec4`
+    vec4 params;        // x: kind; glyphs: y 1 for a shadow (a color glyph's outline),
+                        // z the page of the atlas; shadows: y sigma; images: y
+                        // texture; rects: y where the `vec4`
                         // naming its gradients is in `parts`, plus one (0: none); rects and
                         // shadows: z where the parts of its shape begin, w how many
                         // (0: a plain box)

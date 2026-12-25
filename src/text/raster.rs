@@ -16,6 +16,7 @@ use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia as ts;
 
+use crate::text::blur;
 use crate::text::colr::{self, PathPen};
 
 /// How far past a whole pixel a glyph begins across, in quarters of one.
@@ -63,6 +64,9 @@ pub struct GlyphKey {
     pub x_bin: SubpixelBin,
     /// Synthetic oblique skew angle in degrees (0 when none).
     pub skew: i8,
+    /// For the blurred shadow of the glyph, the standard deviation of its
+    /// blur, in quarters of a physical pixel; 0 for the glyph itself.
+    pub blur: u16,
 }
 
 pub fn hash_coords<T: Hash>(coords: &[T]) -> u64 {
@@ -106,7 +110,8 @@ pub struct Rasterizer {
 }
 
 impl Rasterizer {
-    /// Rasterizes the glyph of `key` from face `key.font_index` of the font file `data`.
+    /// Rasterizes the glyph of `key` from face `key.font_index` of the font
+    /// file `data`, or its shadow blurred, if `key.blur` says it is.
     pub fn render(
         &mut self,
         data: &[u8],
@@ -129,9 +134,13 @@ impl Rasterizer {
             &heap
         };
         let location = LocationRef::new(norm);
-        colr::rasterize(&font, glyph, size, location)
+        let image = colr::rasterize(&font, glyph, size, location)
             .or_else(|| bitmap(&font, glyph, size))
-            .or_else(|| self.outline(&font, key, glyph, size, location))
+            .or_else(|| self.outline(&font, key, glyph, size, location))?;
+        if key.blur == 0 {
+            return Some(image);
+        }
+        Some(blur::blurred(&image, key.blur as f32 / 4.0))
     }
 
     /// Drops the hinting instances; they are built again on demand.

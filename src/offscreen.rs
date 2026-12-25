@@ -555,6 +555,33 @@ mod tests {
     }
 
     #[test]
+    fn a_blurred_text_shadow_spreads_out_around_the_glyphs() {
+        let Some(mut off) = offscreen() else { return };
+        let shot = Shot::new(120.0, 60.0).background(Color::WHITE);
+        // Pixels redder than they are anything else: the shadow, where the
+        // glyphs are not over it.
+        let reddish = |pic: &Picture| {
+            let (px, _) = pic.pixels.as_chunks::<4>();
+            px.iter().filter(|p| p[0] > p[1].saturating_add(4)).count()
+        };
+        let mut shadowed = |blur: f32| {
+            let shadow = crate::TextShadow::new(0.0, 0.0, Color::hex(0xff0000)).blur(blur);
+            let pic = off.draw(shot, || {
+                col()
+                    .padding(20.0)
+                    .child(text("oriel").color(Color::BLACK).text_shadow(shadow))
+            });
+            pic.unwrap()
+        };
+        // Unblurred, it shows only at the edges of the glyphs over it.
+        let (hard, soft) = (reddish(&shadowed(0.0)), shadowed(6.0));
+        let spread = reddish(&soft);
+        assert!(spread > 3 * hard, "{spread} against {hard}");
+        // Not as far as the corner.
+        assert!(near(soft.pixel(1, 1), [255, 255, 255, 255]));
+    }
+
+    #[test]
     fn an_animation_is_drawn_at_rest_or_on_its_way() {
         let Some(mut off) = offscreen() else { return };
         let view = || {

@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::geom::{Corners, Edges, Rect, Vec2};
 use crate::image::Image;
 use crate::reactive::{Scope, Signal};
-use crate::style::{Color, Fill, Gradient, Look, TextShadow};
+use crate::style::{Color, Fill, Gradient, Look, TextShadow, TextShadows};
 use crate::text::{Buffer, TextBuffer};
 
 const UNBOUNDED: Rect = Rect {
@@ -26,12 +26,13 @@ const UNBOUNDED: Rect = Rect {
 /// Dynamic per-run styling applied when drawing a [`TextBuffer`] on a [`Canvas`].
 ///
 /// Changing colors, decorations, or shadows here does not re-shape the buffer.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextPaint {
     pub color: Color,
     pub underline: bool,
     pub strikethrough: bool,
-    pub shadow: Option<TextShadow>,
+    /// Its shadows, the first drawn over the others.
+    pub shadows: TextShadows,
 }
 
 impl TextPaint {
@@ -40,7 +41,7 @@ impl TextPaint {
             color,
             underline: false,
             strikethrough: false,
-            shadow: None,
+            shadows: TextShadows::NONE,
         }
     }
 
@@ -54,8 +55,15 @@ impl TextPaint {
         self
     }
 
-    pub const fn shadow(mut self, shadow: TextShadow) -> Self {
-        self.shadow = Some(shadow);
+    /// One shadow, in place of any it had.
+    pub fn shadow(self, shadow: TextShadow) -> Self {
+        self.shadows(shadow)
+    }
+
+    /// Several shadows (an array or a `Vec`), the first drawn over the
+    /// others, in place of any it had.
+    pub fn shadows(mut self, shadows: impl Into<TextShadows>) -> Self {
+        self.shadows = shadows.into();
         self
     }
 }
@@ -527,8 +535,7 @@ impl Canvas {
         moving: bool,
     ) {
         let origin = origin.into();
-        let shadows = runs.iter().filter_map(|r| r.shadow);
-        let reach = shadows.fold(0.0_f32, |m, s| m.max(s.reach()));
+        let reach = runs.iter().map(|r| r.shadows.reach()).fold(0.0, f32::max);
         let bbox = buffer.ink().moved(origin).grown(reach);
         let shape = || CanvasShape::Text {
             buffer: buffer.raw_rc(),
@@ -751,7 +758,7 @@ mod tests {
 
     /// The glyphs a frame paints of a long text on a canvas, its top at
     /// `y`, and how many of them show.
-    fn long_text(fit: Fit, font: &Font, paint: TextPaint, y: f32) -> (usize, usize) {
+    fn long_text(fit: Fit, font: &Font, paint: &TextPaint, y: f32) -> (usize, usize) {
         let of = text_frame(fit, font, paint, y);
         let glyphs = of.iter().filter(|i| i.params[0] == gpu::KIND_GLYPH);
         let showing = glyphs
@@ -760,11 +767,12 @@ mod tests {
         (glyphs.count(), showing.count())
     }
 
-    fn text_frame(fit: Fit, font: &Font, paint: TextPaint, y: f32) -> Vec<gpu::Instance> {
+    fn text_frame(fit: Fit, font: &Font, paint: &TextPaint, y: f32) -> Vec<gpu::Instance> {
         let text = "line of text\n".repeat(2000);
         let buf = TextBuffer::plain(&text, font.clone());
+        let paint = paint.clone();
         let view = canvas(move |cx| {
-            cx.text(&buf, (0.0, y), &[paint], false);
+            cx.text(&buf, (0.0, y), std::slice::from_ref(&paint), false);
         })
         .size(200.0, 100.0);
         let mut ts = crate::text::TextSystem::new();
@@ -780,25 +788,25 @@ mod tests {
         let font = Font::new(14.0).line_height(20.0);
         let window = Fit::Window(200.0, 100.0);
         let plain = TextPaint::new(Color::WHITE);
-        let (drawn, showing) = long_text(window, &font, plain, -10_000.0);
+        let (drawn, showing) = long_text(window, &font, &plain, -10_000.0);
         // Ten letters a row, and a row or so out of view either side.
         assert!(showing >= 50, "{showing}");
         assert!(drawn <= showing + 40, "{drawn} drawn, {showing} showing");
         // What cuts off a popup, or a window that draws its own frame, is
         // far outside it.
         for fit in [Fit::Framed(200.0, 100.0), Fit::Content] {
-            let (drawn, showing) = long_text(fit, &font, plain, -10_000.0);
+            let (drawn, showing) = long_text(fit, &font, &plain, -10_000.0);
             assert!(showing >= 50, "{showing}");
             assert!(drawn <= showing + 40, "{drawn} drawn, {showing} showing");
         }
         // So are the lines under and through it: two a row.
-        let lined = plain.underline(true).strikethrough(true);
-        let frame = text_frame(window, &font, lined, -10_000.0);
+        let lined = plain.clone().underline(true).strikethrough(true);
+        let frame = text_frame(window, &font, &lined, -10_000.0);
         let lines = frame.iter().filter(|i| i.params[0] != gpu::KIND_GLYPH);
         let lines = lines.filter(|i| i.rect[2] > 20.0).count();
         assert!((10..=16).contains(&lines), "{lines}");
         // Out of view altogether.
-        assert_eq!(long_text(window, &font, plain, -50_000.0).0, 0);
+        assert_eq!(long_text(window, &font, &plain, -50_000.0).0, 0);
     }
 
     #[test]
@@ -811,13 +819,15 @@ mod tests {
         let tight = Font::new(40.0).line_height(20.0);
         let window = Fit::Window(200.0, 100.0);
         let plain = TextPaint::new(Color::WHITE);
-        let (_, showing) = long_text(window, &tight, plain, -10_000.0);
+        let (_, showing) = long_text(window, &tight, &plain, -10_000.0);
         assert!(showing > 50, "{showing}");
         // A row above the window whose shadow falls in it.
         let font = Font::new(14.0).line_height(20.0);
-        let shadow = plain.shadow(TextShadow::new(0.0, 60.0, Color::WHITE));
-        let (with, _) = long_text(window, &font, shadow, -10_000.0);
-        let (without, _) = long_text(window, &font, plain, -10_000.0);
+        let shadow = plain
+            .clone()
+            .shadow(TextShadow::new(0.0, 60.0, Color::WHITE));
+        let (with, _) = long_text(window, &font, &shadow, -10_000.0);
+        let (without, _) = long_text(window, &font, &plain, -10_000.0);
         assert!(with / 2 >= without + 30, "{with} against {without}");
     }
 
@@ -879,10 +889,14 @@ mod tests {
             of.ops.len()
         };
         let plain = TextPaint::new(Color::WHITE);
-        assert_eq!(kept(plain), 0);
-        let shadow = |y| plain.shadow(TextShadow::new(0.0, y, Color::WHITE));
+        assert_eq!(kept(plain.clone()), 0);
+        let shadow = |y| plain.clone().shadow(TextShadow::new(0.0, y, Color::WHITE));
         assert_eq!(kept(shadow(20.0)), 0);
         assert_eq!(kept(shadow(90.0)), 1);
+        // Of several, the one that reaches farthest.
+        let near = TextShadow::new(0.0, 20.0, Color::WHITE);
+        let far = TextShadow::new(0.0, 90.0, Color::WHITE);
+        assert_eq!(kept(plain.clone().shadows([near, far])), 1);
     }
 
     #[test]

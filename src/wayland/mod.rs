@@ -1251,6 +1251,7 @@ impl State {
             Placement::Below => (Anchor::BottomLeft, Gravity::BottomRight, Adjust::FLIP_Y),
             Placement::Above => (Anchor::TopLeft, Gravity::TopRight, Adjust::FLIP_Y),
             Placement::AboveCentered => (Anchor::Top, Gravity::Top, Adjust::FLIP_Y),
+            Placement::RightCentered => (Anchor::Right, Gravity::Right, Adjust::FLIP_X),
             Placement::Right => (Anchor::TopRight, Gravity::BottomRight, Adjust::FLIP_X),
             Placement::Left => (Anchor::TopLeft, Gravity::BottomLeft, Adjust::FLIP_X),
         };

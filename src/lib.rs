@@ -87,7 +87,7 @@ pub use session::Session;
 pub use shape::{Angle, Circle, Part, RoundRect, Shape, Triangle};
 pub use style::{
     Caret, CaretMotion, Color, Ellipsis, Font, Gradient, Look, Shadow, Shadows, Stop, TextAlign,
-    TextShadow,
+    TextShadow, TextShadows,
 };
 pub use task::{
     Elapsed, Interval, NextFrame, Sleep, Task, TaskError, Timeout, Unblock, Until, interval,
@@ -105,9 +105,9 @@ pub use ui::{
 pub use view::spacing;
 pub use view::{
     El, ForEach, IntoChildren, IntoLength, IntoValue, Items, NodeRef, PartOf, Placed, Placement,
-    Popup, Presence, Show, Shown, Value, View, canvas, choose, col, div, dynamic, for_each, grid,
-    image, input, kind, list, part, popup_placed, presence, row, scroll, scroll_x, show, span,
-    text, transition,
+    Popup, Presence, Show, Shown, Side, Value, View, canvas, choose, col, div, dynamic, for_each,
+    grid, image, input, kind, list, part, popup_placed, presence, row, scroll, scroll_x, show,
+    span, text, transition,
 };
 pub use wayland::Output;
 pub use xkbcommon::xkb::Keysym;

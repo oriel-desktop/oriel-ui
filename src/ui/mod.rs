@@ -2791,6 +2791,135 @@ mod tests {
     }
 
     #[test]
+    fn blurred_text_shadows_are_its_glyphs_blurred_and_bigger_by_the_blur() {
+        if !TextSystem::new().has_fonts() {
+            return;
+        }
+        use crate::style::TextShadow;
+        let shade = Color::hex(0x0000ff);
+        // A blur of 4 is a standard deviation of 2: 6 pixels of room each way.
+        let shadow = signal(TextShadow::new(0.0, 2.0, shade).blur(4.0));
+        let words = NodeRef::new();
+        let view = col().color(Color::WHITE).padding(20.0).child(
+            text("ab")
+                .underline(true)
+                .text_shadow(shadow)
+                .node_ref(words),
+        );
+        let mut r = Rig::new(view, (200.0, 200.0));
+        let of = |out: &[Instance], kind: f32, c: Color| -> Vec<Instance> {
+            out.iter()
+                .filter(|i| i.params[0] == kind && i.fill == c.to_array())
+                .copied()
+                .collect()
+        };
+        let out = r.frame().instances;
+        let ink = of(&out, crate::gpu::KIND_GLYPH, Color::WHITE);
+        let shadows = of(&out, crate::gpu::KIND_GLYPH, shade);
+        assert_eq!((ink.len(), shadows.len()), (2, 2));
+        for (sh, g) in shadows.iter().zip(&ink) {
+            // On the whole pixel nearest, whatever quarter the glyph is on.
+            let off = sh.rect[0] - (g.rect[0] - 6.0);
+            assert!(off.abs() <= 1.0, "{sh:?} {g:?}");
+            assert_eq!(sh.rect[1], g.rect[1] + 2.0 - 6.0);
+            assert!(sh.rect[2] >= g.rect[2] + 11.0 && sh.rect[3] == g.rect[3] + 12.0);
+        }
+        // Its line's shadow is a box's, blurred as much and not cut out.
+        let lines = of(&out, crate::gpu::KIND_SHADOW, shade);
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].params[1], lines[0].border[3]), (2.0, 1.0));
+        // What it may draw in holds what its blur spreads to.
+        let e = tree::with(|t| t.nodes[words.id().unwrap()].placed.extent);
+        let b = words.bounds().unwrap();
+        assert!(e.y + e.h >= b.y + b.h + 2.0 + 6.0);
+
+        // Too little to blur, it is the glyphs again.
+        shadow.set(TextShadow::new(0.0, 2.0, shade).blur(0.1));
+        let out = r.frame().instances;
+        let shadows = of(&out, crate::gpu::KIND_GLYPH, shade);
+        for (sh, g) in shadows.iter().zip(&ink) {
+            assert_eq!(sh.rect, [g.rect[0], g.rect[1] + 2.0, g.rect[2], g.rect[3]]);
+        }
+    }
+
+    #[test]
+    fn several_text_shadows_are_drawn_the_last_first_and_all_under_the_glyphs() {
+        if !TextSystem::new().has_fonts() {
+            return;
+        }
+        use crate::style::{TextShadow, TextShadows};
+        let near = Color::hex(0x0000ff);
+        let wide = Color::hex(0xff0000);
+        let hard = Color::hex(0x00ff00);
+        let (over, under) = (Color::hex(0xff00ff), Color::hex(0x00ffff));
+        // A tight one over a wide one, over one not blurred at all.
+        let shadows = signal(TextShadows::from([
+            TextShadow::new(0.0, 1.0, near).blur(2.0),
+            TextShadow::new(0.0, 2.0, wide).blur(8.0),
+            TextShadow::new(3.0, 0.0, hard),
+        ]));
+        let words = NodeRef::new();
+        let view = col().color(Color::WHITE).padding(20.0).child(
+            text("ab")
+                .underline(true)
+                .text_shadows(shadows)
+                .span(span("c").text_shadows([
+                    TextShadow::new(0.0, 1.0, over).blur(2.0),
+                    TextShadow::new(0.0, -1.0, under).blur(2.0),
+                ]))
+                .span(span("d").text_shadows(TextShadows::NONE))
+                .node_ref(words),
+        );
+        let mut r = Rig::new(view, (200.0, 200.0));
+        let at = |out: &[Instance], kind: f32, c: Color| -> Vec<usize> {
+            let of = |i: &Instance| i.params[0] == kind && i.fill == c.to_array();
+            (0..out.len()).filter(|&k| of(&out[k])).collect()
+        };
+        let glyph = crate::gpu::KIND_GLYPH;
+        let out = r.frame().instances;
+        let ink = at(&out, glyph, Color::WHITE);
+        let [near_at, wide_at, hard_at] = [near, wide, hard].map(|c| at(&out, glyph, c));
+        assert_eq!(ink.len(), 4);
+        assert_eq!((near_at.len(), wide_at.len(), hard_at.len()), (2, 2, 2));
+        let (over_at, under_at) = (at(&out, glyph, over), at(&out, glyph, under));
+        assert_eq!((over_at.len(), under_at.len()), (1, 1), "the span's own");
+
+        // Each shadow of all the glyphs under the one before it, and all of
+        // them under the glyphs.
+        let before = |a: &[usize], b: &[usize]| a.iter().max() < b.iter().min();
+        assert!(before(&hard_at, &wide_at) && before(&wide_at, &near_at));
+        assert!(before(&near_at, &ink) && before(&over_at, &ink));
+        assert!(before(&hard_at, &under_at) && before(&under_at, &near_at));
+        // Each shadow's line under its glyphs, over the shadow after it.
+        let wide_line = at(&out, crate::gpu::KIND_SHADOW, wide);
+        let hard_line = at(&out, crate::gpu::KIND_RECT, hard);
+        assert_eq!((wide_line.len(), hard_line.len()), (1, 1));
+        assert!(before(&hard_at, &wide_line) && before(&wide_line, &wide_at));
+
+        // Each as its own blur has it: 3 and 12 pixels of room each way.
+        let g = out[ink[0]];
+        let (n, w, h) = (out[near_at[0]], out[wide_at[0]], out[hard_at[0]]);
+        assert_eq!((n.rect[3], w.rect[3]), (g.rect[3] + 6.0, g.rect[3] + 24.0));
+        assert_eq!(n.rect[1], g.rect[1] + 1.0 - 3.0);
+        assert_eq!(w.rect[1], g.rect[1] + 2.0 - 12.0);
+        assert_eq!(h.rect, [g.rect[0] + 3.0, g.rect[1], g.rect[2], g.rect[3]]);
+        // Blurred alike, two are the same glyph blurred once.
+        let (o, u) = (out[over_at[0]], out[under_at[0]]);
+        assert_eq!((o.uv, o.params[2]), (u.uv, u.params[2]));
+        assert_eq!(o.rect[1], u.rect[1] + 2.0);
+        // What it may draw in holds the one that reaches farthest.
+        let e = tree::with(|t| t.nodes[words.id().unwrap()].placed.extent);
+        let b = words.bounds().unwrap();
+        assert!(e.y + e.h >= b.y + b.h + 2.0 + 12.0);
+
+        // One of them, as one alone is.
+        shadows.set(TextShadow::new(0.0, 1.0, near).into());
+        let out = r.frame().instances;
+        assert_eq!(at(&out, glyph, near).len(), 2);
+        assert!(at(&out, glyph, wide).is_empty() && at(&out, glyph, hard).is_empty());
+    }
+
+    #[test]
     fn spans_are_set_in_their_own_font_and_color() {
         if !TextSystem::new().has_fonts() {
             return;
